@@ -1,0 +1,549 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>WebAuthn PRF explicit create/get</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 48px auto; padding: 0 16px; }
+    button { font: inherit; padding: 10px 14px; margin-right: 8px; cursor: pointer; }
+    pre { background: #f4f4f4; padding: 16px; overflow: auto; border-radius: 8px; white-space: pre-wrap; }
+    code { background: #f4f4f4; padding: 2px 4px; border-radius: 4px; }
+    .muted { color: #666; }
+  </style>
+</head>
+<body>
+  <h1>WebAuthn PRF explicit create/get</h1>
+
+  <p>
+    Current mode: <code id="mode"></code>
+  </p>
+
+  <p>
+    <button id="goCreate">Go to #create</button>
+    <button id="goGet">Go to #get</button>
+    <button id="clearStored">Clear stored credential ID</button>
+  </p>
+
+  <p class="muted">
+    Fragment args: <code>rpId</code>, <code>publicKey</code>, <code>postUrl</code>,
+    <code>salt</code>, <code>session</code>, <code>mode</code>.
+  </p>
+
+  <hr />
+
+  <div id="actions"></div>
+
+  <pre id="out"></pre>
+
+  <script>
+    const STORAGE_KEY = "prfme.credentialId.v1";
+
+    const modeEl = document.getElementById("mode");
+    const actions = document.getElementById("actions");
+    const out = document.getElementById("out");
+
+    function log(...args) {
+      out.textContent += args.join(" ") + "\n";
+    }
+
+    function clearLog() {
+      out.textContent = "";
+    }
+
+    function randomBytes(n) {
+      const b = new Uint8Array(n);
+      crypto.getRandomValues(b);
+      return b;
+    }
+
+    function bytesToBase64Url(buffer) {
+      const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+      let bin = "";
+      for (const b of bytes) bin += String.fromCharCode(b);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    }
+
+    function base64UrlToBytes(b64url) {
+      const b64 = b64url
+        .replace(/-/g, "+")
+        .replace(/_/g, "/")
+        .padEnd(Math.ceil(b64url.length / 4) * 4, "=");
+
+      return Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    }
+
+    function textBytes(text) {
+      return new TextEncoder().encode(text);
+    }
+
+    async function sha256Bytes(bytes) {
+      return crypto.subtle.digest("SHA-256", bytes);
+    }
+
+    async function sha256(text) {
+      return crypto.subtle.digest("SHA-256", textBytes(text));
+    }
+
+    function isIpv4(hostname) {
+      return /^\d+\.\d+\.\d+\.\d+$/.test(hostname);
+    }
+
+    function getDefaultRpId() {
+      const hostname = location.hostname;
+
+      if (hostname === "localhost") return "localhost";
+      if (hostname === "127.0.0.1") return "localhost";
+      if (hostname === "::1") return "localhost";
+      if (isIpv4(hostname)) return hostname;
+
+      return hostname;
+    }
+
+    function getDefaultPostUrl() {
+      return new URL("/webauthn-prf-result", location.origin).toString();
+    }
+
+    function parseHashArgs() {
+      let raw = location.hash || "";
+
+      if (raw.startsWith("#")) raw = raw.slice(1);
+
+      let mode = "home";
+      let query = raw;
+
+      if (raw.startsWith("create")) {
+        mode = "create";
+        query = raw.slice("create".length);
+      } else if (raw.startsWith("get")) {
+        mode = "get";
+        query = raw.slice("get".length);
+      }
+
+      if (query.startsWith("?")) query = query.slice(1);
+      if (query.startsWith("&")) query = query.slice(1);
+
+      const params = new URLSearchParams(query);
+
+      if (params.get("mode") === "create") mode = "create";
+      if (params.get("mode") === "get") mode = "get";
+
+      return {
+        mode,
+        rpId: params.get("rpId") || "",
+        publicKey: params.get("publicKey") || "",
+        postUrl: params.get("postUrl") || "",
+        salt: params.get("salt") || "",
+        session: params.get("session") || ""
+      };
+    }
+
+    function getRpId(args = parseHashArgs()) {
+      return args.rpId || getDefaultRpId();
+    }
+
+    function getPostUrl(args = parseHashArgs()) {
+      return args.postUrl || getDefaultPostUrl();
+    }
+
+    function assertSafePostUrl(postUrl) {
+      const url = new URL(postUrl, location.href);
+
+      const isLocalhost =
+        url.hostname === "localhost" ||
+        url.hostname === "127.0.0.1" ||
+        url.hostname === "::1";
+
+      if (url.protocol !== "https:" && !isLocalhost) {
+        throw new Error("postUrl must be https:, except localhost during development");
+      }
+
+      return url.toString();
+    }
+
+    function printEnvironment() {
+      const args = parseHashArgs();
+
+      log("origin:", location.origin);
+      log("protocol:", location.protocol);
+      log("hostname:", location.hostname);
+      log("rpId:", getRpId(args));
+      log("stored credential ID:", localStorage.getItem(STORAGE_KEY) || "(none)");
+      log("fragment mode:", args.mode);
+      log("fragment rpId override:", args.rpId || "(derived)");
+      log("fragment publicKey:", args.publicKey || "(none)");
+      log("postUrl:", getPostUrl(args));
+      log("fragment salt:", args.salt || "(derived)");
+      log("fragment session:", args.session || "(none)");
+      log("");
+    }
+
+    async function deriveSalt(args) {
+      if (args.salt) {
+        return base64UrlToBytes(args.salt);
+      }
+
+      const defaultSaltText = [
+        "prfme wrapper v1",
+        location.origin,
+        getRpId(args),
+        args.session || ""
+      ].join("|");
+
+      return new Uint8Array(await sha256(defaultSaltText));
+    }
+
+    async function buildTranscript(args, credentialId, prfResult, salt) {
+      const postUrl = getPostUrl(args);
+
+      const body = {
+        protocol: "prfme.v1",
+        origin: location.origin,
+        rpId: getRpId(args),
+        mode: args.mode,
+        session: args.session || null,
+        publicKey: args.publicKey || null,
+        postUrl,
+        credentialId,
+        salt: bytesToBase64Url(salt),
+        prfResult: bytesToBase64Url(prfResult)
+      };
+
+      const encoded = textBytes(JSON.stringify(body));
+      const digest = await sha256Bytes(encoded);
+
+      return {
+        body,
+        transcriptHash: bytesToBase64Url(digest)
+      };
+    }
+
+    async function encryptForPublicKeyPlaceholder(args, payload) {
+      /*
+        TODO:
+        Replace this placeholder with real X25519 + HKDF + AEAD.
+
+        Intended shape:
+
+          recipientPublicKey = base64UrlToBytes(args.publicKey)
+
+          browserEphemeral = x25519.generateKeyPair()
+          sharedSecret = x25519(browserEphemeral.secretKey, recipientPublicKey)
+
+          aeadKey = HKDF(
+            sharedSecret,
+            salt = transcriptHash,
+            info = "prfme.v1 browser-to-cli"
+          )
+
+          ciphertext = AEAD_Encrypt(
+            key = aeadKey,
+            plaintext = JSON.stringify(payload),
+            aad = transcriptHash
+          )
+
+          return {
+            kind: "x25519-aead",
+            ephemeralPublicKey: base64url(browserEphemeral.publicKey),
+            ciphertext: base64url(ciphertext),
+            transcriptHash: payload.transcriptHash
+          }
+
+        This placeholder intentionally does NOT provide confidentiality.
+      */
+
+      return {
+        kind: "debug-plaintext-not-encrypted",
+        warning: "Replace encryptForPublicKeyPlaceholder() with X25519 + HKDF + AEAD before using this for secrets.",
+        recipientPublicKey: args.publicKey || null,
+        ...payload
+      };
+    }
+
+    async function maybePostResult(args, payload) {
+      const postUrl = assertSafePostUrl(getPostUrl(args));
+      const outbound = await encryptForPublicKeyPlaceholder(args, payload);
+
+      log("Posting result to:");
+      log(postUrl);
+      log("");
+
+      const res = await fetch(postUrl, {
+        method: "POST",
+        mode: "cors",
+        credentials: "omit",
+        headers: {
+          "content-type": "application/json"
+        },
+        body: JSON.stringify(outbound)
+      });
+
+      log("POST status:", String(res.status), res.statusText);
+
+      const text = await res.text();
+      if (text) {
+        log("POST response:");
+        log(text);
+      }
+    }
+
+    async function createCredential() {
+      clearLog();
+      printEnvironment();
+
+      const args = parseHashArgs();
+      const rpId = getRpId(args);
+      const existingCredentialId = localStorage.getItem(STORAGE_KEY);
+
+      const publicKey = {
+        challenge: randomBytes(32),
+        rp: {
+          name: "PRF Test",
+          id: rpId
+        },
+        user: {
+          id: randomBytes(32),
+          name: "local-user",
+          displayName: "Local User"
+        },
+        pubKeyCredParams: [
+          { type: "public-key", alg: -7 },
+          { type: "public-key", alg: -257 }
+        ],
+        authenticatorSelection: {
+          authenticatorAttachment: "platform",
+          residentKey: "required",
+          requireResidentKey: true,
+          userVerification: "required"
+        },
+        attestation: "none",
+        timeout: 60000,
+        extensions: {
+          prf: {}
+        }
+      };
+
+      if (existingCredentialId) {
+        publicKey.excludeCredentials = [{
+          type: "public-key",
+          id: base64UrlToBytes(existingCredentialId)
+        }];
+
+        log("Using excludeCredentials for stored credential:");
+        log(existingCredentialId);
+        log("");
+      }
+
+      log("Calling navigator.credentials.create()...");
+
+      const credential = await navigator.credentials.create({ publicKey });
+
+      const credentialId = bytesToBase64Url(credential.rawId);
+      localStorage.setItem(STORAGE_KEY, credentialId);
+
+      const ext = credential.getClientExtensionResults();
+
+      log("");
+      log("Created credential ID:");
+      log(credentialId);
+      log("");
+      log("Client extension results:");
+      log(JSON.stringify(ext, null, 2));
+      log("");
+      log("PRF enabled:", String(Boolean(ext.prf && ext.prf.enabled)));
+
+      const payload = {
+        protocol: "prfme.v1",
+        mode: "create",
+        origin: location.origin,
+        rpId,
+        session: args.session || null,
+        credentialId,
+        prfEnabled: Boolean(ext.prf && ext.prf.enabled),
+        clientExtensionResults: ext
+      };
+
+      await maybePostResult(args, payload);
+    }
+
+    async function getPrf() {
+      clearLog();
+      printEnvironment();
+
+      const args = parseHashArgs();
+      const rpId = getRpId(args);
+      const credentialId = localStorage.getItem(STORAGE_KEY);
+      const salt = await deriveSalt(args);
+
+      const publicKey = {
+        challenge: randomBytes(32),
+        rpId,
+        userVerification: "required",
+        timeout: 60000,
+        extensions: {
+          prf: {
+            eval: {
+              first: salt
+            }
+          }
+        }
+      };
+
+      if (credentialId) {
+        publicKey.allowCredentials = [{
+          type: "public-key",
+          id: base64UrlToBytes(credentialId)
+        }];
+
+        log("Using allowCredentials with stored credential:");
+        log(credentialId);
+        log("");
+      } else {
+        log("No stored credential ID.");
+        log("Calling get() without allowCredentials, so browser may show discoverable credentials or QR.");
+        log("");
+      }
+
+      log("Calling navigator.credentials.get()...");
+
+      const assertion = await navigator.credentials.get({ publicKey });
+
+      const returnedCredentialId = bytesToBase64Url(assertion.rawId);
+      localStorage.setItem(STORAGE_KEY, returnedCredentialId);
+
+      const ext = assertion.getClientExtensionResults();
+
+      log("");
+      log("Returned credential ID:");
+      log(returnedCredentialId);
+      log("");
+
+      if (!ext.prf) {
+        log("No PRF result. Browser/authenticator may not support PRF.");
+        log("Client extension results:");
+        log(JSON.stringify(ext, null, 2));
+        return;
+      }
+
+      if (!ext.prf.results || !ext.prf.results.first) {
+        log("PRF extension present, but no first result returned.");
+        log("Client extension results:");
+        log(JSON.stringify(ext, null, 2));
+        return;
+      }
+
+      const prfResult = new Uint8Array(ext.prf.results.first);
+
+      log("PRF result base64url:");
+      log(bytesToBase64Url(prfResult));
+      log("");
+      log("Client extension results:");
+      log(JSON.stringify(ext, null, 2));
+      log("");
+
+      const transcript = await buildTranscript(args, returnedCredentialId, prfResult, salt);
+
+      const payload = {
+        protocol: "prfme.v1",
+        mode: "get",
+        origin: location.origin,
+        rpId,
+        session: args.session || null,
+        credentialId: returnedCredentialId,
+        salt: bytesToBase64Url(salt),
+        prfResult: bytesToBase64Url(prfResult),
+        transcriptHash: transcript.transcriptHash,
+        clientExtensionResults: ext
+      };
+
+      await maybePostResult(args, payload);
+    }
+
+    function setMode(hash) {
+      const args = parseHashArgs();
+      const params = new URLSearchParams();
+
+      if (args.rpId) params.set("rpId", args.rpId);
+      if (args.publicKey) params.set("publicKey", args.publicKey);
+      if (args.postUrl) params.set("postUrl", args.postUrl);
+      if (args.salt) params.set("salt", args.salt);
+      if (args.session) params.set("session", args.session);
+
+      const qs = params.toString();
+      location.hash = qs ? `${hash}?${qs}` : hash;
+
+      render();
+    }
+
+    function runSafely(fn) {
+      fn().catch(err => {
+        log("");
+        log("ERROR:", err.name || "Error", err.message || String(err));
+        console.error(err);
+      });
+    }
+
+    function render() {
+      const args = parseHashArgs();
+      const mode = args.mode;
+
+      modeEl.textContent = mode;
+      actions.innerHTML = "";
+      clearLog();
+
+      if (mode === "create") {
+        const p = document.createElement("p");
+        p.textContent = "Create a new platform passkey with PRF requested. If a stored credential ID exists, it will be sent in excludeCredentials so creation should fail with InvalidStateError if that same credential already exists.";
+
+        const btn = document.createElement("button");
+        btn.textContent = "Create passkey";
+        btn.onclick = () => runSafely(createCredential);
+
+        actions.appendChild(p);
+        actions.appendChild(btn);
+
+        printEnvironment();
+        return;
+      }
+
+      if (mode === "get") {
+        const p = document.createElement("p");
+        p.textContent = "Get an existing credential and request a PRF result. If a credential ID is stored, it will be used in allowCredentials.";
+
+        const btn = document.createElement("button");
+        btn.textContent = "Get PRF";
+        btn.onclick = () => runSafely(getPrf);
+
+        actions.appendChild(p);
+        actions.appendChild(btn);
+
+        printEnvironment();
+        return;
+      }
+
+      const p = document.createElement("p");
+      p.innerHTML = `
+        Choose <code>#create</code> to create a passkey, or <code>#get</code>
+        to retrieve the PRF result from an existing passkey.
+        <br><br>
+        Example:
+        <br>
+        <code>#get?publicKey=BASE64URL_KEY&amp;postUrl=https%3A%2F%2Fexample.com%2Fresult&amp;session=abc123</code>
+      `;
+
+      actions.appendChild(p);
+      printEnvironment();
+    }
+
+    document.getElementById("goCreate").onclick = () => setMode("#create");
+    document.getElementById("goGet").onclick = () => setMode("#get");
+
+    document.getElementById("clearStored").onclick = () => {
+      localStorage.removeItem(STORAGE_KEY);
+      render();
+    };
+
+    window.addEventListener("hashchange", render);
+    render();
+  </script>
+</body>
+</html>
